@@ -1,0 +1,220 @@
+# Nimbus Health Threat Hunt Report
+
+**Client / Organization:** Nimbus Health
+**Environment:** Windows estate — billing, HR, IT, file server (`nh-*` hosts)
+**Telemetry Sources:** Microsoft Sentinel (`law-cyber-range` workspace) · Microsoft Defender for Endpoint — `DeviceLogonEvents`, `DeviceProcessEvents`, `DeviceFileEvents`, `DeviceEvents`
+**Investigation Window:** 08–18 March 2026 (UTC)
+**Account Under Review:** `j.morris` (Billing Analyst — submissions role)
+**Requested By:** Nimbus Health, framed as a stale-access / posture review
+**Prepared By:** Threat Hunt Team, Cyber Range SOC
+
+---
+
+## Table of Contents
+
+1. [Executive Summary](#executive-summary)
+2. [Scope & Methodology](#scope--methodology)
+3. [Account Identification and Initial Anomaly](#1-account-identification-and-initial-anomaly)
+4. [Noise Triage: Ruling Out False Positives](#2-noise-triage-ruling-out-false-positives)
+5. [Reconnaissance](#3-reconnaissance)
+6. [Lateral Movement](#4-lateral-movement)
+7. [Collection: Billing Workflow](#5-collection-billing-workflow)
+8. [Collection: Cross-Department HR Data](#6-collection-cross-department-hr-data)
+9. [Root Cause](#7-root-cause)
+10. [MITRE ATT&CK Mapping](#8-mitre-attck-mapping)
+11. [Consolidated Timeline](#9-consolidated-timeline)
+12. [Conclusion and Recommendations](#10-conclusion-and-recommendations)
+
+---
+
+## Executive Summary
+
+Nimbus Health requested a routine posture review after a billing analyst's account, `j.morris`, showed unusual activity. The engagement was framed by the client as stale-access housekeeping — the expectation was that an employee had simply retained access they no longer needed. The telemetry does not support that framing.
+
+The investigation found that the `j.morris` account was operated by an external actor over RDP from public IP addresses outside the clinic's network, using entirely valid, unrevoked credentials. From the billing workstation, the account was used to enumerate the internal network, pivot to two additional hosts, and reach into the billing workflow's sign-off and audit-trail records — data outside the account's operational role. From there, the intrusion moved into the HR share, collecting payroll, compensation, performance, and recognition records spanning at least two employees. One payroll file was renamed and relocated into the billing share, disguised as a native billing exception record to avoid drawing attention.
+
+No malware, exploit tooling, or unauthorized software was found anywhere in the chain. Every action was carried out using native Windows utilities and legitimate account access. That combination — external access driving a valid account, deliberate masquerading of collected data, and no malicious tooling — points to a deliberate, targeted data-collection operation conducted under the cover of an insider account, not a curious employee and not a malware infection.
+
+### Key Findings
+
+- **Compromised account:** `j.morris`'s billing credentials were operated via RDP from two external IP addresses (`193.36.225.245`, `136.144.33.18`), not from the billing workstation's expected local use.
+- **Reconnaissance:** two distinct command bursts (native `cmd.exe`, then PowerShell) profiled the account's own permissions, the local subnet, and the domain before any lateral movement occurred.
+- **Lateral movement:** two RDP hops from the billing workstation — one to an IT workstation that shows no follow-on activity (a confirmed dead end), and one to the Nimbus file server, where the substantive activity occurred.
+- **Scope violation:** the account reached into the billing workflow's `Approved` (sign-off) folder and edited the workflow's audit-trail file — actions with no legitimate basis for a submissions-only billing analyst.
+- **Cross-department collection:** multiple HR records were accessed in a single session — compensation history, a merit/performance-linked pay review, an awards shortlist, and payroll data belonging to a different employee.
+- **Data staging and masquerading:** a payroll file was renamed to a billing-styled filename and relocated into the billing `Exceptions` folder; the legitimate scheduled-task script was separately renamed, indicating deliberate persistence camouflage.
+- **No malware or exploitation:** every technique observed used native, pre-existing Windows tools and legitimate credentials — consistent with MITRE ATT&CK **T1078 (Valid Accounts)** rather than a malware-driven intrusion.
+
+---
+
+## Scope & Methodology
+
+| | |
+|---|---|
+| **Workspace** | `law-cyber-range` (Microsoft Sentinel) |
+| **Host scope** | `nh-*` (Nimbus Health estate only) |
+| **Time window** | 08–18 March 2026 (UTC) |
+| **Data sources** | `DeviceLogonEvents` (authentication), `DeviceProcessEvents` (execution), `DeviceFileEvents` (file activity), `DeviceEvents` |
+
+All queries were bound to the Nimbus host prefix and the March 2026 window to avoid cross-contamination with other tenants sharing the workspace and with an unrelated, later incident on the same estate. Analysis proceeded by first establishing a baseline of normal account and logon behavior across the estate, then isolating the reviewed account's deviations from that baseline, and finally reconstructing its activity chronologically across all four telemetry sources.
+
+---
+
+## 1. Account Identification and Initial Anomaly
+
+A baseline logon profile was built across all Nimbus accounts by counting distinct hosts touched per account. Legitimate department staff (e.g., `m.perez`, `a.chen`, `l.rodriguez`, `c.wright`, `d.patel`) each showed a consistent baseline of three hosts — their own workstation, the domain controller, and the file server — consistent with normal domain authentication.
+
+The `j.morris` account, anchored on the billing workstation `nh-wks-bill-01`, broke that pattern: four distinct hosts, and critically, a `RemoteInteractive` logon type that its peers largely did not carry. RemoteInteractive (RDP) sessions on a billing analyst's account — rather than local `Interactive` logons — was the first indicator that this account was not being used from the billing desk.
+
+Isolating `j.morris`'s logons by type confirmed the account's sessions were dominated by `Network` (367) and `Batch` (204) events — largely automated noise — but 21 `RemoteInteractive` sessions stood apart. Examining the source addresses on those sessions showed they originated from `193.36.225.245` and `136.144.33.18` — public, non-internal IP addresses, not Nimbus's internal `10.x` range. This directly contradicts the client's stale-access framing: the account was not idle or forgotten, it was being actively driven from outside the organization.
+
+---
+
+## 2. Noise Triage: Ruling Out False Positives
+
+Before attributing activity to an operator, the account's process history was checked for automated noise that could be mistaken for hands-on-keyboard activity. Two patterns were ruled out:
+
+- A recurring **OneDrive client self-update**: `cmd.exe /q /c del` and `rmdir` commands removing stale `OneDriveSetup.exe` installer files and version-numbered folders from the OneDrive update cache, spawned by `explorer.exe`/`userinit.exe` in paired, near-simultaneous timestamps. This is standard OneDrive update-cleanup behavior, not attacker activity.
+- Standard **Windows first-logon/profile initialization noise** (`ie4uinit.exe -ClearIconCache`, `unregmp2.exe /FirstLogon`, Edge setup/update processes) appearing at the start of each new RDP session — the operating system building a fresh session, not a person issuing commands.
+
+Filtering this noise out was necessary to correctly identify the point where genuine hands-on-keyboard activity began.
+
+---
+
+## 3. Reconnaissance
+
+The first genuine interactive activity was a bare `cmd.exe` launched directly by `explorer.exe` at 12:42 PM on 11 March — a real interactive shell opened by a person, not a scheduled or automated process. A short, deliberate command burst followed:
+
+```
+whoami
+hostname
+net use
+net view
+net view \\NH-FS-01
+```
+
+This is classic initial orientation: confirm identity, confirm hostname, check existing connections, sweep the visible network, then narrow in on one named target — the Nimbus file server, `NH-FS-01`.
+
+A second, broader burst followed roughly 30 minutes later from an interactive PowerShell session, widening the net beyond a single host:
+
+```
+net view
+net view /domain:nimbus
+arp -a
+nslookup <sequential internal IPs>
+```
+
+The ARP cache dump combined with sequential `nslookup` resolution of local IP addresses built a live, name-resolved map of the local subnet. This mapping activity was not idle — it directly preceded and informed the account's next move, a lateral pivot to another host, confirming the recon was purposeful rather than exploratory.
+
+---
+
+## 4. Lateral Movement
+
+From the billing workstation, the account opened `RemoteInteractive` sessions to two further hosts, both sourced from the billing workstation's own internal address (`10.1.0.207`) — meaning `nh-wks-bill-01` was being used as an internal pivot point once the operator had a foothold.
+
+| Host | Role | Source of Session | Outcome |
+|---|---|---|---|
+| `nh-wks-bill-01` | Billing workstation (`j.morris`) | External — `193.36.225.245` / `136.144.33.18` | Entry point. Used as an internal pivot base for further RDP hops. |
+| `nh-wks-it-01` | IT workstation | Internal — `10.1.0.207` (`nh-wks-bill-01`) | **Dead end.** Session established, no commands run, no files touched — first-logon Windows/Edge noise only. |
+| `nh-fs-01` | File server | Internal — `10.1.0.207` (`nh-wks-bill-01`) | **Real objective.** Privilege check, share enumeration, sign-off folder access, audit-trail edit, cross-department HR collection. |
+
+The IT workstation hop was checked directly rather than assumed significant: process and file telemetry on `nh-wks-it-01` for the session window showed nothing beyond standard Windows/Edge first-logon initialization — no shell activity, no file access, no follow-on commands. This is a confirmed dead end, evidence that the account landed there but the operator did not act — the absence of activity is itself a finding, not an oversight in the hunt.
+
+The file server hop, by contrast, is where the substantive activity occurred, detailed in the following sections.
+
+---
+
+## 5. Collection: Billing Workflow
+
+Immediately after landing on `nh-fs-01`, the operator ran `whoami /groups` — a privilege/permission check — followed by `net share` and `net1 share`, enumerating what the file server exposed. This is consistent with an operator orienting themselves on a newly reached host before acting on it, mirroring the earlier recon pattern on the billing workstation.
+
+Explorer activity then shows direct navigation into `Billing\Approved` — the sign-off stage of the billing workflow. A submissions-only billing analyst has no legitimate reason to be in this folder; their role's normal output is confined to `Billing\Pending`, where the legitimate hourly scheduled task (`baseline-billing.vbs`) writes `pending_claim_CLM-*.csv` files. Two invoices were opened directly from the `Approved` folder via Notepad:
+
+- `approved_pending_invoice_INV-664215_20260310.txt`
+- `approved_pending_invoice_INV-773221_20260311.txt`
+
+Shortly after, the workflow's audit-trail file — `C:\Shares\Billing\2026-03\AuditTrail\review_audit_20260311.txt` — was modified. The file's routine modification pattern is a paired, roughly-hourly automated write; the account's edit at 12:13:59 PM falls outside that cadence, indicating a manual edit to the record intended to reflect a reviewer's actions rather than a submitter's.
+
+---
+
+## 6. Collection: Cross-Department HR Data
+
+In the same session, the account browsed into the HR share, touching three distinct subfolders and record categories rather than a single targeted file:
+
+- `HR\Compensation`: `compensation_change_log_20260310.txt` and `merit_increase_review_20260309.txt` (12:49–12:50 PM)
+- `HR\Payroll`: `temp_payroll_review_jmorris_20260311.txt` (12:59 PM)
+- `HR\Awards`: `quarterly_awards_shortlist_20260310.txt` (1:00 PM)
+
+This breadth — three separate HR categories accessed within an eleven-minute window — is inconsistent with a single opportunistic lookup. It is consistent with methodical collection across whatever the HR share exposed, mapping to MITRE ATT&CK **T1005 (Data from Local System)**.
+
+At 1:02:01 PM, the payroll file retrieved minutes earlier was renamed and relocated:
+
+```
+temp_payroll_review_jmorris_20260311.txt  →  payroll_exception_reference_20260311.txt.txt
+```
+
+The file was moved into `C:\Shares\Billing\2026-03\Exceptions`, positioned to sit alongside legitimate `pending_claim_CLM-*` and `approved_pending_claim_CLM-*` records without drawing attention. The double `.txt.txt` extension is the artifact that exposes the rename as improvised rather than a native billing-system output.
+
+The final file-touching action on the file server was opening `payroll_review_dpatel_20260311.txt` — payroll data belonging to `d.patel`, a different employee entirely, and the account previously established as the legitimate baseline for the billing role. This confirms the collection was not confined to the account holder's own records.
+
+---
+
+## 7. Root Cause
+
+On 10 March at 11:37:58 AM — prior to the reconnaissance and collection activity described above — the legitimate scheduled-task script `C:\scripts\baseline-billing.vbs` was renamed to `billing-baseline.vbs`. This is the origin of the two similarly-named scripts observed throughout the timeline (`baseline-billing.vbs` and `billing-baseline.vbs`) and represents a deliberate move to camouflage activity under a name that would pass a casual glance as the routine scheduled billing task.
+
+Taken together with the renamed payroll file, this establishes a consistent pattern of deliberate masquerading throughout the intrusion, not incidental naming collisions.
+
+**The root cause is a compromised valid account (`j.morris`), operated by an external actor over RDP using unrevoked, legitimate credentials.** No malware, exploit tooling, or unauthorized software was introduced at any point — every action was carried out with native Windows utilities already present on the estate. This absence of malicious tooling, combined with the external access point and the deliberate masquerading of both persistence (renamed script) and collected data (renamed payroll file), rules out both a malware infection and an innocent insider mistake. Nobody produces this sequence of decisions — external RDP access, systematic reconnaissance, a dead-end pivot followed by a targeted one, scope violation into sign-off and audit records, multi-category HR collection, and disguised relocation of stolen data — by accident.
+
+---
+
+## 8. MITRE ATT&CK Mapping
+
+| Technique ID | Technique | Evidence |
+|---|---|---|
+| **T1078** | Valid Accounts | Entire intrusion conducted on `j.morris`'s legitimate, unrevoked billing-analyst credentials. No exploitation or credential-cracking activity observed. |
+| **T1021.001** | Remote Services: RDP | `RemoteInteractive` logons used at every hop: external IPs into `nh-wks-bill-01`, then internal pivots (sourced from `10.1.0.207`) into `nh-wks-it-01` and `nh-fs-01`. |
+| **T1087 / T1069** | Account & Group Discovery | `whoami /groups` executed on `nh-fs-01` to check privilege level immediately after landing. |
+| **T1135 / T1018** | Network Share & Remote System Discovery | `net view`, `net view /domain:nimbus`, `net share`/`net1 share`, `arp -a`, and a sequential `nslookup` sweep of the local subnet. |
+| **T1005** | Data from Local System | Direct navigation into `Billing\Approved` and multiple HR subfolders (Compensation, Payroll, Awards), reading files outside the account's operational role. |
+| **T1036** | Masquerading | Scheduled-task script renamed (`baseline-billing.vbs` → `billing-baseline.vbs`); stolen payroll file renamed to `payroll_exception_reference_20260311.txt.txt` and relocated into the billing Exceptions folder to blend in with legitimate claim files. |
+| **T1074** *(candidate)* | Data Staged | Renamed payroll file staged inside the billing share under a disguised name, positioned for later retrieval/exfiltration rather than acted on immediately. |
+
+---
+
+## 9. Consolidated Timeline
+
+| Date / Time (UTC) | Host | Event |
+|---|---|---|
+| 3/9 – 3/17 | `nh-wks-bill-01` | RemoteInteractive (RDP) logons to `j.morris`'s billing workstation from external IPs `193.36.225.245` and `136.144.33.18` — not internal Nimbus addresses. |
+| 3/10, 09:55–11:29 | `nh-wks-bill-01` | OneDrive client self-update cleanup (del/rmdir of `OneDriveSetup.exe` and version folders). Confirmed noise, not attacker activity. |
+| 3/10, 11:37:58 | `nh-wks-bill-01` | `C:\scripts\baseline-billing.vbs` renamed to `billing-baseline.vbs` — the legitimate hourly scheduled-task script is renamed, creating a masquerade later used to camouflage activity. |
+| 3/11, 12:42–12:44 | `nh-wks-bill-01` | Initial recon burst from `cmd.exe`: `whoami, hostname, net use, net view, net view \\NH-FS-01` — orientation commands ending on a named target host. |
+| 3/11, 13:16–13:20 | `nh-wks-bill-01` | Second recon burst from `powershell.exe`: `net view, net view /domain:nimbus, arp -a`, then a string of `nslookup` calls resolving the local subnet — building a live map of reachable hosts. |
+| 3/11, 13:27:05 | `nh-wks-it-01` | RemoteInteractive logon sourced from `nh-wks-bill-01` (`10.1.0.207`). No process or file activity beyond standard Windows/Edge first-logon initialization — confirmed dead end. |
+| 3/11, 13:36:50 | `nh-fs-01` | RemoteInteractive logon sourced from `nh-wks-bill-01` (`10.1.0.207`) — the real target, the Nimbus file server. |
+| 3/11, 13:37:23 | `nh-fs-01` | `whoami /groups` — privilege/permission check immediately after landing. |
+| 3/11, 13:37:46 | `nh-fs-01` | `net share` / `net1 share` — enumeration of shares hosted on the file server. |
+| 3/11, 12:10–12:12* | `nh-fs-01` (share) | Explorer navigates directly into `Billing\Approved` — the sign-off stage of the billing workflow, outside a submissions-only analyst's role. Opens two invoices via Notepad: `approved_pending_invoice_INV-664215_20260310.txt` and `approved_pending_invoice_INV-773221_20260311.txt`. |
+| 3/11, 12:13:59 | `nh-fs-01` (share) | `review_audit_20260311.txt` modified out of its routine hourly cadence — an edit to the record meant to reflect a reviewer's actions, not a submitter's. |
+| 3/11, 12:49:56–13:00:06 | `nh-fs-01` (share) | Browses into `HR\Compensation` (`compensation_change_log_20260310.txt`, `merit_increase_review_20260309.txt`), `HR\Payroll` (`temp_payroll_review_jmorris_20260311.txt`), and `HR\Awards` (`quarterly_awards_shortlist_20260310.txt`) — multi-category HR collection in one session. |
+| 3/11, 13:02:01 | `nh-fs-01` (share) | `temp_payroll_review_jmorris_20260311.txt` renamed to `payroll_exception_reference_20260311.txt.txt` and relocated into `Billing\Exceptions` — disguised as a native billing artifact. The double `.txt.txt` extension is the tell. |
+| 3/11, 13:40:08 | `nh-fs-01` | `payroll_review_dpatel_20260311.txt` created and opened in Notepad — payroll data belonging to a different employee entirely (`d.patel`). Last file-touching action on the file server. |
+
+*\* Timestamps for share-based file activity are recorded from the file server's local file event log.*
+
+---
+
+## 10. Conclusion and Recommendations
+
+The client's proposed framing — a curious employee who retained access they should have had revoked — does not hold against the evidence. This was a valid-account compromise: `j.morris`'s credentials were used by an external operator, over RDP, from outside the clinic's network, to systematically reconnoiter the estate, move laterally, exceed the account's operational role, and collect sensitive data spanning both the billing sign-off workflow and multiple categories of HR records belonging to more than one employee. The renamed payroll file staged inside the billing share indicates the data was being prepared for retrieval or exfiltration, not idly viewed.
+
+### Recommendations
+
+- Treat `j.morris`'s credentials as compromised: force a password reset, revoke and reissue all active sessions/tokens, and review for credential reuse elsewhere in the estate.
+- Restrict RDP access to internal, MFA-gated jump hosts only; block direct RemoteInteractive logons to workstations from external/public IP space.
+- Apply least-privilege share permissions so a submissions-role billing account cannot read `Billing\Approved`, `Billing\AuditTrail`, or any HR subfolder.
+- Alert on scheduled-task script modifications/renames in `C:\scripts`, and baseline expected file-hash/name pairs for recurring automation.
+- Notify and support the affected employees (including `d.patel`) whose payroll and HR records were accessed, per applicable data-breach and privacy obligations.
+- Review `DeviceFileEvents` for the disguised `payroll_exception_reference_20260311.txt.txt` file's subsequent access or transfer history to determine whether exfiltration was completed.
